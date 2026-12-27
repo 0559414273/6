@@ -39,7 +39,7 @@ on:
         description: "html_segments only: target length of each part, in seconds"
         required: false
         type: string
-        default: "120"
+        default: "500"
 
       embed_lyrics:
         description: "Embed lyrics in MP3 (Web search + YouTube description fallback)"
