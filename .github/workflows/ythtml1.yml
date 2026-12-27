@@ -1,0 +1,652 @@
+name: YouTube Downloader html 1
+
+on:
+  workflow_dispatch:
+    inputs:
+      youtube_url:
+        description: "YouTube URL"
+        required: true
+        type: string
+
+      release_name:
+        description: "Release name"
+        required: true
+        type: string
+
+      download_type:
+        description: "Download type"
+        required: true
+        type: choice
+        options:
+          - video
+          - audio
+          - html
+          - html_segments
+        default: html
+
+      video_quality:
+        description: "Video quality"
+        required: true
+        type: choice
+        options:
+          - "4K"
+          - "1080p"
+          - "720p"
+          - "480p"
+        default: "1080p"
+
+      segment_seconds:
+        description: "html_segments only: target length of each part, in seconds"
+        required: false
+        type: string
+        default: "120"
+
+      embed_lyrics:
+        description: "Embed lyrics in MP3 (Web search + YouTube description fallback)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y \
+            ffmpeg \
+            p7zip-full \
+            zip \
+            unzip \
+            git \
+            curl \
+            wget \
+            python3 \
+            python3-pip \
+            python3-venv
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: 2.x
+
+      - name: Install yt-dlp
+        shell: bash
+        run: |
+          set -e
+          python3 -m venv "$HOME/yt-dlp-venv"
+          source "$HOME/yt-dlp-venv/bin/activate"
+          python -m pip install --upgrade pip
+          python -m pip install --upgrade "yt-dlp[default]"
+          yt-dlp --version
+
+      - name: Install BGUtil server
+        shell: bash
+        run: |
+          set -e
+          BGUTIL_VERSION="2.0.2"
+          git clone \
+            --single-branch \
+            --branch "$BGUTIL_VERSION" \
+            https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git \
+            "$HOME/bgutil-ytdlp-pot-provider"
+          cd "$HOME/bgutil-ytdlp-pot-provider/server"
+          npm ci
+          npx tsc
+
+      - name: Install BGUtil plugin
+        shell: bash
+        run: |
+          set -e
+          source "$HOME/yt-dlp-venv/bin/activate"
+          python -m pip install \
+            "bgutil-ytdlp-pot-provider==2.0.2"
+
+      - name: Start BGUtil server
+        shell: bash
+        run: |
+          set -e
+          cd "$HOME/bgutil-ytdlp-pot-provider/server"
+          nohup node build/main.js \
+            --host 127.0.0.1 \
+            --port 4416 \
+            > "$HOME/bgutil.log" 2>&1 &
+          BGUTIL_PID=$!
+          echo "$BGUTIL_PID" > "$HOME/bgutil.pid"
+          echo "Waiting for BGUtil..."
+          for i in {1..30}; do
+            if kill -0 "$BGUTIL_PID" 2>/dev/null; then
+              echo "BGUtil is running."
+              sleep 2
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "BGUtil failed to start."
+          cat "$HOME/bgutil.log" || true
+          exit 1
+
+      - name: Create YouTube cookies
+        shell: bash
+        env:
+          YOUTUBE_COOKIES: ${{ secrets.YOUTUBE_COOKIES }}
+        run: |
+          set -e
+          if [ -z "$YOUTUBE_COOKIES" ]; then
+            echo "ERROR: YOUTUBE_COOKIES secret is empty."
+            exit 1
+          fi
+          printf '%s\n' "$YOUTUBE_COOKIES" > "$HOME/cookies.txt"
+          chmod 600 "$HOME/cookies.txt"
+          if [ ! -s "$HOME/cookies.txt" ]; then
+            echo "ERROR: cookies.txt is empty."
+            exit 1
+          fi
+
+      - name: Prepare folders
+        shell: bash
+        run: |
+          set -e
+          rm -rf download
+          rm -rf release_files
+          mkdir -p download
+          mkdir -p release_files
+
+      - name: Set video quality
+        if: ${{ inputs.download_type == 'video' || inputs.download_type == 'html' || inputs.download_type == 'html_segments' }}
+        shell: bash
+        env:
+          VIDEO_QUALITY: ${{ inputs.video_quality }}
+        run: |
+          set -e
+          case "$VIDEO_QUALITY" in
+            "4K") MAX_HEIGHT=2160 ;;
+            "1080p") MAX_HEIGHT=1080 ;;
+            "720p") MAX_HEIGHT=720 ;;
+            "480p") MAX_HEIGHT=480 ;;
+            *) MAX_HEIGHT=1080 ;;
+          esac
+          echo "MAX_HEIGHT=$MAX_HEIGHT" >> "$GITHUB_ENV"
+
+      - name: Download video
+        if: ${{ inputs.download_type == 'video' || inputs.download_type == 'html' || inputs.download_type == 'html_segments' }}
+        shell: bash
+        env:
+          VIDEO_URL: ${{ inputs.youtube_url }}
+        run: |
+          set -e
+          source "$HOME/yt-dlp-venv/bin/activate"
+          echo "Requested maximum quality: ${MAX_HEIGHT}p"
+          yt-dlp \
+            --force-ipv4 \
+            --verbose \
+            --newline \
+            --playlist-end 10 \
+            --cookies "$HOME/cookies.txt" \
+            --retries 10 \
+            --fragment-retries 10 \
+            --file-access-retries 10 \
+            --extractor-retries 5 \
+            --retry-sleep "http:exp=1:20" \
+            --retry-sleep "fragment:exp=1:20" \
+            --socket-timeout 30 \
+            --js-runtimes deno \
+            --remote-components ejs:github \
+            --extractor-args "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416" \
+            --format "bv*[height<=${MAX_HEIGHT}]+ba/b[height<=${MAX_HEIGHT}]/bv*+ba/b" \
+            --merge-output-format mp4 \
+            --output "download/%(title)s.%(ext)s" \
+            --restrict-filenames \
+            "$VIDEO_URL"
+
+      - name: Embed Video in HTML (Base64, auto-split above 200MB, CSS-only FS)
+        if: ${{ inputs.download_type == 'html' }}
+        shell: bash
+        run: |
+          python3 - << 'EOF'
+          import base64
+          import glob
+          import html
+          import os
+          import shutil
+          import subprocess
+
+          MAX_HTML = 200 * 1000 * 1000  # גבול 200MB לכל קובץ
+
+          HEAD = """<!doctype html>
+          <html lang="he" dir="rtl">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta name="color-scheme" content="dark">
+          <title>__TITLE__</title>
+          <style>
+          html { color-scheme: dark; background: #121212; }
+          body { font-family: system-ui, Arial, sans-serif; background: #121212; color: #e4e4e4; margin: 0; padding: 10px; }
+          .container { max-width: 100%; width: 800px; margin: 0 auto; text-align: center; }
+          h1 { font-size: 1.2em; margin: 10px 0 15px; color: #fff; word-break: break-all; }
+          .player { width: 100%; }
+          video { width: 100%; max-height: 85vh; border-radius: 8px; background: #000; outline: none; display: block; margin: 0 auto; color-scheme: dark; }
+          .btn { display: inline-block; margin-top: 12px; padding: 8px 18px; background: #3a3a3a; color: #fff; border-radius: 8px; cursor: pointer; user-select: none; }
+          .close { display: none; }
+
+          /* מסך מלא מדומה מבוסס CSS */
+          #fs:checked ~ .container h1,
+          #fs:checked ~ .container .open { display: none; }
+          #fs:checked ~ .container { width: auto; margin: 0; }
+          #fs:checked ~ .close { display: block; position: fixed; top: 10px; right: 10px; z-index: 10001; margin: 0; opacity: .85; }
+          #fs:checked ~ .container .player {
+            position: fixed; z-index: 10000; background: #000;
+            top: 0; left: 0; width: 100vw; height: 100vh;
+          }
+          #fs:checked ~ .container video { width: 100%; height: 100%; max-height: none; border-radius: 0; }
+
+          /* סיבוב: רק כשהטלפון עומד והסרטון אופקי (מסומן ב-land) */
+          @media (orientation: portrait) {
+            #fs:checked ~ .container .player.land {
+              top: 50%; left: 50%;
+              width: 100vh; height: 100vw;
+              transform: translate(-50%, -50%) rotate(90deg);
+            }
+          }
+          </style>
+          </head>
+          <body>
+          <input type="checkbox" id="fs" hidden>
+          <label for="fs" class="btn close">✕ סגור</label>
+          <div class="container">
+          <h1>__TITLE__</h1>
+          <div class="player __CLS__">
+          <video controls playsinline controlsList="nofullscreen" disablepictureinpicture>
+          <source type="video/mp4" src="data:video/mp4;base64,"""
+
+          FOOT = """">
+          </video>
+          </div>
+          <label for="fs" class="btn open">⛶ מסך מלא</label>
+          </div>
+          </body>
+          </html>
+          """
+
+          def get_orientation_class(path):
+              try:
+                  r = subprocess.run(
+                      ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", path],
+                      check=True, capture_output=True, text=True)
+                  w, h = map(int, r.stdout.strip().split('x'))
+                  return "land" if w > h else ""
+              except:
+                  return "land"
+
+          def write_html(mp4, out, title, cls_name):
+              with open(out, "w", encoding="utf-8") as o:
+                  o.write(HEAD.replace("__TITLE__", html.escape(title)).replace("__CLS__", cls_name))
+                  with open(mp4, "rb") as i:
+                      while True:
+                          chunk = i.read(3 * 1024 * 1024)
+                          if not chunk:
+                              break
+                          o.write(base64.b64encode(chunk).decode("ascii"))
+                  o.write(FOOT)
+
+          def duration(path):
+              r = subprocess.run(
+                  ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                  check=True, capture_output=True, text=True)
+              return float(r.stdout.strip())
+
+          for video_path in sorted(glob.glob("download/*.mp4")):
+              title = os.path.splitext(os.path.basename(video_path))[0]
+              out_html = f"download/{title}.html"
+              print(f"Processing: {video_path}")
+
+              # זיהוי אוטומטי אם הסרטון אורך או רוחב
+              cls_name = get_orientation_class(video_path)
+
+              write_html(video_path, out_html, title, cls_name)
+              size = os.path.getsize(out_html)
+              print(f"  single HTML: {size/1048576:.1f} MB")
+
+              if size <= MAX_HTML:
+                  os.remove(video_path)
+                  continue
+
+              print("  over 200MB, splitting into parts")
+              os.remove(out_html)
+
+              total_dur = duration(video_path)
+              bytes_per_sec = os.path.getsize(video_path) / total_dur
+              seg = max(5, int((MAX_HTML * 0.85 / 1.34) / bytes_per_sec))
+
+              done = False
+              for attempt in range(8):
+                  work = "seg_work"
+                  shutil.rmtree(work, ignore_errors=True)
+                  os.makedirs(work)
+
+                  subprocess.run(
+                      ["ffmpeg", "-y", "-loglevel", "error", "-i", video_path,
+                       "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                       "-f", "segment", "-segment_time", str(seg),
+                       "-reset_timestamps", "1", "-segment_format", "mp4",
+                       "-segment_format_options", "movflags=+faststart",
+                       f"{work}/part_%03d.mp4"],
+                      check=True)
+
+                  parts = sorted(glob.glob(f"{work}/part_*.mp4"))
+                  total = len(parts)
+                  outs = []
+                  ok = True
+                  for n, p in enumerate(parts, start=1):
+                      o = f"download/{title}_part{n:02d}.html"
+                      write_html(p, o, f"{title} - חלק {n} מתוך {total}", cls_name)
+                      outs.append(o)
+                      if os.path.getsize(o) > MAX_HTML:
+                          ok = False
+                          break
+
+                  if ok:
+                      print(f"  -> {total} parts, segment={seg}s")
+                      done = True
+                      break
+
+                  for o in outs:
+                      if os.path.exists(o):
+                          os.remove(o)
+                  seg = max(5, int(seg * 0.7))
+                  print(f"  part too big, retrying with segment={seg}s")
+
+              shutil.rmtree("seg_work", ignore_errors=True)
+              if not done:
+                  raise SystemExit("Could not split into parts under 200MB")
+              os.remove(video_path)
+          EOF
+
+      - name: Build segmented HTML (parts, preload none)
+        if: ${{ inputs.download_type == 'html_segments' }}
+        shell: bash
+        env:
+          SEGMENT_SECONDS: ${{ inputs.segment_seconds }}
+        run: |
+          python3 - << 'EOF'
+          import base64
+          import glob
+          import html
+          import os
+          import shutil
+          import subprocess
+
+          try:
+              SEG = int(os.environ.get("SEGMENT_SECONDS") or "120")
+          except ValueError:
+              SEG = 120
+          if SEG < 10:
+              SEG = 10
+
+          def fmt(t):
+              t = int(round(t))
+              h, r = divmod(t, 3600)
+              m, s = divmod(r, 60)
+              return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+          def duration(path):
+              out = subprocess.run(
+                  ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                   "-of", "csv=p=0", path],
+                  check=True, capture_output=True, text=True).stdout.strip()
+              return float(out)
+
+          def write_b64(out_f, path):
+              with open(path, "rb") as in_f:
+                  while True:
+                      chunk = in_f.read(3 * 1024 * 1024)
+                      if not chunk:
+                          break
+                      out_f.write(base64.b64encode(chunk).decode("ascii"))
+
+          CSS = """
+          body { font-family: system-ui, Arial, sans-serif; background: #121212; color: #e4e4e4; margin: 0; padding: 10px; }
+          .container { max-width: 100%; width: 800px; margin: 0 auto; text-align: center; }
+          h1 { font-size: 1.2em; margin: 10px 0 15px; color: #fff; }
+          h2 { font-size: 1em; margin: 28px 0 8px; color: #ccc; font-weight: normal; }
+          nav { position: sticky; top: 0; z-index: 10; background: #1e1e1e; padding: 8px; margin-bottom: 10px; display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; border-radius: 8px; }
+          nav a { color: #fff; text-decoration: none; background: #3a3a3a; padding: 4px 10px; border-radius: 6px; font-size: 14px; }
+          nav a:hover { background: #5a5a5a; }
+          section { scroll-margin-top: 70px; }
+          video { width: 100%; max-height: 85vh; border-radius: 8px; background: #000; outline: none; display: block; margin: 0 auto; }
+          """
+
+          shutil.rmtree("seg_work", ignore_errors=True)
+          os.makedirs("seg_work")
+
+          for idx, video_path in enumerate(sorted(glob.glob("download/*.mp4")), start=1):
+              title = os.path.splitext(os.path.basename(video_path))[0]
+              print(f"Segmenting: {video_path} (target {SEG}s per part)")
+
+              work = f"seg_work/{idx}"
+              os.makedirs(work)
+
+              subprocess.run(
+                  ["ffmpeg", "-y", "-loglevel", "error", "-i", video_path,
+                   "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                   "-f", "segment", "-segment_time", str(SEG),
+                   "-reset_timestamps", "1", "-segment_format", "mp4",
+                   "-segment_format_options", "movflags=+faststart",
+                   f"{work}/part_%03d.mp4"],
+                  check=True)
+
+              parts = sorted(glob.glob(f"{work}/part_*.mp4"))
+              if not parts:
+                  raise SystemExit("ffmpeg produced no parts")
+              print(f"  -> {len(parts)} parts")
+
+              posters = []
+              for p in parts:
+                  jpg = p[:-4] + ".jpg"
+                  r = subprocess.run(
+                      ["ffmpeg", "-y", "-loglevel", "error", "-ss", "1", "-i", p,
+                       "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "6", jpg])
+                  if r.returncode != 0 or not os.path.exists(jpg):
+                      subprocess.run(
+                          ["ffmpeg", "-y", "-loglevel", "error", "-i", p,
+                           "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "6", jpg])
+                  posters.append(jpg if os.path.exists(jpg) else None)
+
+              durs = [duration(p) for p in parts]
+              starts, acc = [], 0.0
+              for d in durs:
+                  starts.append(acc)
+                  acc += d
+
+              total = len(parts)
+              safe_title = html.escape(title)
+              output_html = f"download/{title}.html"
+
+              with open(output_html, "w", encoding="utf-8") as out_f:
+                  out_f.write('<!doctype html>\n<html lang="he" dir="rtl">\n<head>\n')
+                  out_f.write('<meta charset="utf-8">\n')
+                  out_f.write('<meta name="viewport" content="width=device-width, initial-scale=1">\n')
+                  out_f.write(f"<title>{safe_title}</title>\n<style>{CSS}</style>\n</head>\n<body>\n")
+                  out_f.write(f'<div class="container">\n<h1>{safe_title}</h1>\n<nav>')
+                  for i in range(total):
+                      out_f.write(f'<a href="#part{i+1}">{i+1}</a>')
+                  out_f.write("</nav>\n")
+
+                  for i, p in enumerate(parts):
+                      label = f"חלק {i+1} מתוך {total} · {fmt(starts[i])}–{fmt(starts[i]+durs[i])}"
+                      out_f.write(f'<section id="part{i+1}">\n<h2>{label}</h2>\n')
+                      out_f.write('<video controls playsinline preload="none"')
+                      if posters[i]:
+                          out_f.write(' poster="data:image/jpeg;base64,')
+                          write_b64(out_f, posters[i])
+                          out_f.write('"')
+                      out_f.write('>\n<source type="video/mp4" src="data:video/mp4;base64,')
+                      write_b64(out_f, p)
+                      out_f.write('">\n</video>\n</section>\n')
+                      print(f"  part {i+1}/{total} written")
+
+                  out_f.write("</div>\n</body>\n</html>\n")
+
+              print(f"Created: {output_html} ({os.path.getsize(output_html)/1048576:.1f} MB)")
+              os.remove(video_path)
+
+          shutil.rmtree("seg_work", ignore_errors=True)
+          EOF
+
+      - name: Download audio
+        if: ${{ inputs.download_type == 'audio' }}
+        shell: bash
+        env:
+          VIDEO_URL: ${{ inputs.youtube_url }}
+        run: |
+          set -e
+          source "$HOME/yt-dlp-venv/bin/activate"
+          EXTRA_ARGS=""
+          if [ "${{ inputs.embed_lyrics }}" = "true" ]; then
+            EXTRA_ARGS="--write-info-json"
+          fi
+          yt-dlp \
+            --force-ipv4 \
+            --verbose \
+            --newline \
+            --playlist-end 10 \
+            --cookies "$HOME/cookies.txt" \
+            --retries 10 \
+            --fragment-retries 10 \
+            --file-access-retries 10 \
+            --extractor-retries 5 \
+            --retry-sleep "http:exp=1:20" \
+            --retry-sleep "fragment:exp=1:20" \
+            --socket-timeout 30 \
+            --js-runtimes deno \
+            --remote-components ejs:github \
+            --extractor-args "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416" \
+            --extract-audio \
+            --audio-format mp3 \
+            --audio-quality 0 \
+            --embed-thumbnail \
+            --convert-thumbnails jpg \
+            --add-metadata \
+            $EXTRA_ARGS \
+            --output "download/%(title)s.%(ext)s" \
+            --restrict-filenames \
+            "$VIDEO_URL"
+
+      - name: Fetch and Embed Lyrics from Web
+        if: ${{ inputs.download_type == 'audio' && inputs.embed_lyrics == true }}
+        shell: bash
+        run: |
+          source "$HOME/yt-dlp-venv/bin/activate"
+          python -m pip install syncedlyrics mutagen
+          python - << 'EOF'
+          import os, glob, json, re
+          from mutagen.id3 import ID3, USLT
+          import syncedlyrics
+
+          for filepath in glob.glob("download/*.mp3"):
+              try:
+                  audio = ID3(filepath)
+                  try: title = str(audio['TIT2'].text[0])
+                  except: title = ""
+                  try: artist = str(audio['TPE1'].text[0])
+                  except: artist = ""
+                  
+                  info_file = filepath.rsplit('.', 1)[0] + '.info.json'
+                  desc = ""
+                  if os.path.exists(info_file):
+                      with open(info_file, 'r', encoding='utf-8') as f:
+                          info = json.load(f)
+                          if not title: title = info.get('title', '')
+                          if not artist: artist = info.get('uploader', '')
+                          desc = info.get('description', '')
+                  
+                  if not title: title = os.path.basename(filepath)
+
+                  query = f"{artist} {title}".strip()
+                  lyrics_text = ""
+                  
+                  try:
+                      lrc = syncedlyrics.search(query)
+                      if lrc:
+                          lyrics_text = re.sub(r'\[\d{2}:\d{2}\.\d{2,3}\]', '', lrc)
+                          lyrics_text = '\n'.join([line.strip() for line in lyrics_text.split('\n') if line.strip()])
+                  except: pass
+                  
+                  if not lyrics_text and desc:
+                      lines = desc.split('\n')
+                      if len(lines) > 5: lyrics_text = desc
+                  
+                  if lyrics_text:
+                      audio.add(USLT(encoding=3, lang='XXX', desc='Lyrics', text=lyrics_text))
+                      audio.save()
+              except: pass
+          EOF
+          rm -f download/*.info.json
+
+      - name: Verify downloaded files
+        shell: bash
+        run: |
+          set -e
+          if ! find download -type f | grep -q .; then
+            echo "ERROR: No files were downloaded or generated."
+            exit 1
+          fi
+          find download -type f -printf '%p - %s bytes\n'
+
+      - name: Package download
+        shell: bash
+        run: |
+          set -e
+          LIMIT=$((1990 * 1024 * 1024))
+          TOTAL_SIZE=$(du -sb download | awk '{print $1}')
+          cd download
+          if [ "$TOTAL_SIZE" -le "$LIMIT" ]; then
+            zip -r "../release_files/youtube-download.zip" ./*
+          else
+            zip -r -s 1990m "../release_files/youtube-download.zip" ./*
+          fi
+          cd ..
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NAME: ${{ inputs.release_name }}
+        run: |
+          set -e
+          gh release create \
+            "youtube-${GITHUB_RUN_ID}" \
+            release_files/* \
+            --title "$RELEASE_NAME" \
+            --notes "Generated files from YouTube Downloader Action."
+
+      - name: Delete cookies
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$HOME/cookies.txt"
+
+      - name: Show diagnostic logs
+        if: always()
+        shell: bash
+        run: |
+          echo "BGUtil LOG"
+          cat "$HOME/bgutil.log" 2>/dev/null || true
